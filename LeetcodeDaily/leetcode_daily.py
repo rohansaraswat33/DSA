@@ -1,31 +1,22 @@
-"""Fetch the LeetCode Daily Challenge for a date and the same date in every year back to 2020,
-sorted easy to hard, and scaffold solution files with the problem statement plus starter code."""
+"""Fetch the LeetCode Daily Challenge for a date and the same date in each year back to 2020."""
 
 import argparse
 import datetime as dt
 import json
 import os
-import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from html import unescape
 
 GRAPHQL_URL = "https://leetcode.com/graphql"
 BASE_URL = "https://leetcode.com"
-DEFAULT_OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "problems")
 START_DATE = dt.date(2020, 4, 1)
-MAX_WORKERS = 8
+MAX_WORKERS = 2  # Be gentle with LeetCode; aggressive parallelism can trigger slow responses.
+REQUEST_TIMEOUT = 60
+MAX_RETRIES = 3
 NETWORK_ERRORS = (urllib.error.URLError, RuntimeError, ValueError, TimeoutError)
-
-# langSlug -> (file extension, block comment open/close, header prepended to the snippet)
-LANGUAGES = {
-    "cpp": (".cpp", "/*", "*/", "#include <bits/stdc++.h>\nusing namespace std;\n"),
-    "java": (".java", "/*", "*/", ""),
-    "javascript": (".js", "/*", "*/", ""),
-    "python3": (".py", '"""', '"""', "from typing import List, Optional\n"),
-}
 
 MONTH_QUERY = """
 query dailyCodingQuestionRecords($year: Int!, $month: Int!) {
@@ -46,23 +37,7 @@ query dailyCodingQuestionRecords($year: Int!, $month: Int!) {
 }
 """
 
-QUESTION_QUERY = """
-query questionData($titleSlug: String!) {
-  question(titleSlug: $titleSlug) {
-    questionFrontendId
-    title
-    titleSlug
-    difficulty
-    content
-    hints
-    topicTags { name }
-    codeSnippets { langSlug code }
-  }
-}
-"""
-
 _month_cache = {}
-_question_cache = {}
 
 
 def graphql(query, variables, operation_name):
@@ -80,12 +55,56 @@ def graphql(query, variables, operation_name):
         },
     )
 
-    with urllib.request.urlopen(request, timeout=20) as response:
-        body = json.loads(response.read().decode("utf-8"))
+    # LeetCode's GraphQL endpoint can be intermittently slow or throttle bursts.
+    # Retry transient network failures with exponential backoff.
+    last_error = None
+    for attempt in range(MAX_RETRIES):
+        try:
+            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+                body = json.loads(response.read().decode("utf-8"))
+            break
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_error = exc
+            if attempt == MAX_RETRIES - 1:
+                raise RuntimeError(
+                    f"LeetCode GraphQL request failed after {MAX_RETRIES} attempts "
+                    f"(timeout={REQUEST_TIMEOUT}s): {exc}"
+                ) from exc
+            delay = 2 ** (attempt + 1)
+            if os.environ.get("LEETCODE_DEBUG") == "1":
+                print(
+                    f"DEBUG: request attempt {attempt + 1} failed: {exc}; "
+                    f"retrying in {delay}s",
+                    file=sys.stderr,
+                )
+            time.sleep(delay)
+    else:  # Defensive; the loop either breaks or raises.
+        raise RuntimeError(f"LeetCode GraphQL request failed: {last_error}")
 
     if body.get("errors"):
         raise RuntimeError(body["errors"][0].get("message", "GraphQL error"))
     return body.get("data") or {}
+
+
+def normalize_challenge_date(value):
+    """Return an API challenge date as YYYY-MM-DD.
+
+    LeetCode has returned both date-only strings and ISO timestamps. Keep the
+    date portion so timestamp formatting does not break exact-date lookups.
+    """
+    if value is None:
+        raise ValueError("LeetCode returned a challenge without a date")
+
+    if isinstance(value, (int, float)):
+        # Be defensive in case the API ever returns a Unix timestamp.
+        timestamp = value / 1000 if value > 10_000_000_000 else value
+        return dt.datetime.fromtimestamp(timestamp, tz=dt.timezone.utc).date().isoformat()
+
+    value = str(value).strip()
+    try:
+        return dt.date.fromisoformat(value[:10]).isoformat()
+    except ValueError as exc:
+        raise ValueError(f"Unrecognized LeetCode challenge date: {value!r}") from exc
 
 
 def fetch_month(year, month):
@@ -96,37 +115,51 @@ def fetch_month(year, month):
     data = graphql(
         MONTH_QUERY, {"year": year, "month": month}, "dailyCodingQuestionRecords"
     )
-    daily = data.get("dailyCodingChallengeV2") or {}
-    challenges = {c["date"]: c for c in daily.get("challenges", [])}
+    if "dailyCodingChallengeV2" not in data:
+        raise RuntimeError(
+            f"LeetCode response did not contain dailyCodingChallengeV2 for {year}-{month:02d}"
+        )
+
+    daily = data["dailyCodingChallengeV2"]
+    if daily is None:
+        raise RuntimeError(
+            f"LeetCode returned no daily-challenge data for {year}-{month:02d}"
+        )
+
+    challenges = {}
+    for challenge in daily.get("challenges") or []:
+        if not isinstance(challenge, dict):
+            continue
+
+        try:
+            challenge_date = normalize_challenge_date(challenge.get("date"))
+        except ValueError:
+            if os.environ.get("LEETCODE_DEBUG") == "1":
+                print(
+                    f"DEBUG skipping malformed challenge entry for {year}-{month:02d}: {challenge}",
+                    file=sys.stderr,
+                )
+            continue
+
+        challenges[challenge_date] = challenge
+
     _month_cache[key] = challenges
     return challenges
 
 
-def fetch_question(title_slug):
-    if title_slug in _question_cache:
-        return _question_cache[title_slug]
-
-    question = graphql(QUESTION_QUERY, {"titleSlug": title_slug}, "questionData").get("question")
-    _question_cache[title_slug] = question
-    return question
-
-
-def prefetch_questions(slugs):
-    def warm(slug):
-        try:
-            fetch_question(slug)
-        except NETWORK_ERRORS:
-            pass  # the error resurfaces when the file is written
-
-    if not slugs:
-        return
-    with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(slugs))) as pool:
-        list(pool.map(warm, slugs))
-
-
 def get_daily(day):
     challenges = fetch_month(day.year, day.month)
-    return challenges.get(day.isoformat())
+    challenge = challenges.get(day.isoformat())
+
+    # A missing key can be a genuine non-challenge day, but include nearby
+    # returned dates in the exception-free diagnostics when debugging is on.
+    if challenge is None and os.environ.get("LEETCODE_DEBUG") == "1":
+        returned = ", ".join(sorted(challenges)) or "<none>"
+        print(
+            f"DEBUG {day.year}-{day.month:02d}: API returned dates: {returned}",
+            file=sys.stderr,
+        )
+    return challenge
 
 
 def load_daily(day):
@@ -139,7 +172,10 @@ def load_daily(day):
 def format_entry(day, challenge, verbose):
     header = f"{day.isoformat()} ({day.strftime('%A')})"
     if challenge is None:
-        return f"{header}\n  No daily challenge found (LeetCode dailies start 2020-04-01).\n"
+        return (
+            f"{header}\n"
+            "  No daily challenge was published for this date.\n"
+        )
 
     q = challenge["question"]
     lines = [
@@ -181,86 +217,12 @@ def sort_challenges(results):
     return results
 
 
-def html_to_text(html):
-    if not html:
-        return ""
-    text = re.sub(r"(?is)<(script|style).*?</\1>", "", html)
-    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
-    text = re.sub(r"(?i)</(p|div|pre|ul|ol|h[1-6]|table|tr)>", "\n", text)
-    text = re.sub(r"(?i)<li>", "- ", text)
-    text = re.sub(r"(?i)</li>", "\n", text)
-    text = re.sub(r"(?i)<sup>", "^", text)
-    text = re.sub(r"<[^>]+>", "", text)
-    text = unescape(text).replace("\r\n", "\n").replace("\xa0", " ")
-    text = "\n".join(line.rstrip() for line in text.split("\n"))
-    text = re.sub(r"\n[ \t]+- ", "\n- ", text)
-    text = re.sub(r"(?m)^(- .*)\n\n+(?=- )", r"\1\n", text)
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
-
-
-def pick_snippet(question, lang_slug):
-    for snippet in question.get("codeSnippets") or []:
-        if snippet["langSlug"] == lang_slug:
-            return snippet["code"]
-    return ""
-
-
-def build_file_content(day, challenge, question, lang_slug):
-    _, open_comment, close_comment, header = LANGUAGES[lang_slug]
-    tags = ", ".join(t["name"] for t in question.get("topicTags", [])) or "-"
-
-    block = [
-        open_comment,
-        f"{question['questionFrontendId']}. {question['title']}  [{question['difficulty']}]",
-        f"Daily Challenge: {day.isoformat()}",
-        f"{BASE_URL}{challenge['link']}",
-        f"Topics: {tags}",
-        "",
-        html_to_text(question.get("content")),
-    ]
-
-    hints = question.get("hints") or []
-    if hints:
-        block.append("")
-        block.append("Hints:")
-        block.extend(f"{i}. {html_to_text(h)}" for i, h in enumerate(hints, 1))
-
-    block.append(close_comment)
-
-    parts = ["\n".join(block), ""]
-    if header:
-        parts.append(header)
-    parts.append(pick_snippet(question, lang_slug) or "// No starter code available for this language.")
-    parts.append("")
-    return "\n".join(parts)
-
-
-def folder_name(day):
-    return day.strftime("%d-%b-%Y")
-
-
-def slugify_filename(day, question):
-    return f"{day.year}-{question['questionFrontendId']}-{question['titleSlug']}"
-
-
-def solution_path(day, challenge, lang_slug, folder):
-    name = slugify_filename(day, challenge["question"]) + LANGUAGES[lang_slug][0]
-    return os.path.join(folder, name)
-
-
-def create_solution_file(day, challenge, lang_slug, overwrite, folder):
-    path = solution_path(day, challenge, lang_slug, folder)
-    if os.path.exists(path) and not overwrite:
-        return path, False
-
-    question = fetch_question(challenge["question"]["titleSlug"])
-    if question is None:
-        raise RuntimeError("question details unavailable")
-
-    os.makedirs(folder, exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(build_file_content(day, challenge, question, lang_slug))
-    return path, True
+def format_link_list_entry(number, challenge):
+    question = challenge["question"]
+    return (
+        f"{number}. [{question['title']}]({BASE_URL}{challenge['link']}) "
+        f"({question['difficulty']})"
+    )
 
 
 def main(argv=None):
@@ -283,29 +245,20 @@ def main(argv=None):
         action="store_true",
         help="Output raw JSON instead of text.",
     )
-    parser.add_argument(
-        "--no-create",
-        dest="create",
-        action="store_false",
-        help="Only list the problems, do not scaffold solution files.",
-    )
-    parser.add_argument(
-        "-l",
-        "--lang",
-        default="cpp",
-        choices=sorted(LANGUAGES),
-        help="Language for the generated starter file (default: cpp).",
-    )
-    parser.add_argument(
-        "-o",
-        "--dir",
-        default=DEFAULT_OUTPUT_DIR,
-        help="Root folder for generated files (default: LeetcodeDaily/problems).",
-    )
-    parser.add_argument(
-        "--overwrite",
+    output_mode = parser.add_mutually_exclusive_group()
+    output_mode.add_argument(
+        "--list-only",
+        "--links-only",
+        dest="list_only",
         action="store_true",
-        help="Overwrite an existing solution file instead of keeping your work.",
+        default=True,
+        help="Print problem links and difficulty in Easy-to-Hard order (default).",
+    )
+    output_mode.add_argument(
+        "--full",
+        dest="list_only",
+        action="store_false",
+        help="Show detailed challenge information.",
     )
     args = parser.parse_args(argv)
 
@@ -326,6 +279,8 @@ def main(argv=None):
         for day, challenge, error in pool.map(load_daily, targets):
             if error is not None:
                 print(f"Failed to fetch {day.isoformat()}: {error}", file=sys.stderr)
+                # Do not report a network failure as "No daily challenge found".
+                continue
             results.append((day, challenge))
     sort_challenges(results)
 
@@ -336,35 +291,33 @@ def main(argv=None):
         print(json.dumps(payload, indent=2))
         return 0
 
-    target_folder = os.path.join(args.dir, folder_name(base_day))
-
-    if args.create:
-        prefetch_questions(
-            [
-                challenge["question"]["titleSlug"]
-                for day, challenge in results
-                if challenge is not None
-                and (
-                    args.overwrite
-                    or not os.path.exists(solution_path(day, challenge, args.lang, target_folder))
-                )
-            ]
+    if args.list_only:
+        daily_challenge = next(
+            (challenge for day, challenge in results if day == base_day), None
         )
+        previous_challenges = [
+            (day, challenge)
+            for day, challenge in results
+            if day < base_day and challenge is not None
+        ]
+
+        print("-----------------------------LCD-------------------------------")
+        if daily_challenge is None:
+            print("No daily challenge was published.")
+        else:
+            print(format_link_list_entry(1, daily_challenge))
+
+        print()
+        print("-----------------------------Previous Problems--------------")
+        for number, (_, challenge) in enumerate(previous_challenges, start=1):
+            print(format_link_list_entry(number, challenge))
+        return 0
 
     print(f"LeetCode Daily Challenges on {base_day.strftime('%d %b')}, {START_DATE.year} to {base_day.year}")
     print("Sorted by difficulty: Easy, Medium, Hard")
     print("=" * 60)
     for day, challenge in results:
         print(format_entry(day, challenge, args.verbose), end="")
-        if args.create and challenge is not None:
-            try:
-                path, created = create_solution_file(
-                    day, challenge, args.lang, args.overwrite, target_folder
-                )
-                status = "created" if created else "exists"
-                print(f"  File ({status}): {os.path.relpath(path, os.getcwd())}")
-            except (urllib.error.URLError, RuntimeError, OSError, TimeoutError) as exc:
-                print(f"  File creation failed: {exc}", file=sys.stderr)
         print()
     return 0
 
