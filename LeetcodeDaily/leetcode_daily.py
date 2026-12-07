@@ -246,13 +246,18 @@ def week_bounds(base_day, week_offset=0):
     return monday, monday + dt.timedelta(days=6)
 
 
+def leetcode_today():
+    """Return LeetCode's current date; each daily challenge starts at 00:00 UTC."""
+    return dt.datetime.now(dt.timezone.utc).date()
+
+
 def build_week_targets(monday, sunday):
     """Return every date from monday to sunday and the same dates in each earlier year.
 
     Dates before START_DATE are skipped, as are dates whose challenge is not
-    published yet (LeetCode publishes each daily challenge at 00:00 UTC).
+    published yet.
     """
-    latest = dt.datetime.now(dt.timezone.utc).date()
+    latest = leetcode_today()
     targets = []
     years_back = 0
     # Shift the whole span rather than each date, so leap years keep 29 Feb
@@ -388,7 +393,8 @@ def main(argv=None):
         "--date",
         help=(
             "Any date in the week to show, or the date to show with --day, "
-            "as YYYY-MM-DD (default: today)."
+            "as YYYY-MM-DD (default: today; with --day, LeetCode's current "
+            "date, which changes at 00:00 UTC)."
         ),
     )
     period = parser.add_mutually_exclusive_group()
@@ -441,6 +447,10 @@ def main(argv=None):
             base_day = dt.date.fromisoformat(args.date)
         except ValueError:
             parser.error("--date must be in YYYY-MM-DD format")
+    elif args.day:
+        # Today's daily challenge belongs to LeetCode's UTC date, which can differ
+        # from the local date. The week view keeps the local calendar week.
+        base_day = leetcode_today()
     else:
         base_day = dt.date.today()
 
