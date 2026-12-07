@@ -1,4 +1,10 @@
-"""Fetch the LeetCode Daily Challenge for a date and the same date in each year back to 2020."""
+"""Fetch LeetCode Daily Challenges for a week (Monday to Sunday) or a single date,
+plus the same dates in each earlier year back to 2020.
+
+By default the current week is shown, grouped into Easy, Medium and Hard. Use
+--week-offset to move to earlier (negative) or later (positive) weeks, --date to
+pick the week containing any date, and --day for the single-date view.
+"""
 
 import argparse
 import datetime as dt
@@ -13,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 GRAPHQL_URL = "https://leetcode.com/graphql"
 BASE_URL = "https://leetcode.com"
 START_DATE = dt.date(2020, 4, 1)
+DIFFICULTIES = ("Easy", "Medium", "Hard")
 MAX_WORKERS = 2  # Be gentle with LeetCode; aggressive parallelism can trigger slow responses.
 REQUEST_TIMEOUT = 60
 MAX_RETRIES = 3
@@ -162,11 +169,36 @@ def get_daily(day):
     return challenge
 
 
-def load_daily(day):
+def load_month(key):
     try:
-        return day, get_daily(day), None
+        return key, fetch_month(*key), None
     except NETWORK_ERRORS as exc:
-        return day, None, exc
+        return key, None, exc
+
+
+def fetch_results(targets):
+    """Return (day, challenge) pairs for the target dates, fetching each month only once."""
+    months = sorted({(day.year, day.month) for day in targets})
+    errors = {}
+    if months:
+        with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(months))) as pool:
+            for key, _, error in pool.map(load_month, months):
+                if error is not None:
+                    errors[key] = error
+
+    results = []
+    failed_days = {}
+    for day in targets:
+        key = (day.year, day.month)
+        if key in errors:
+            failed_days.setdefault(key, []).append(day.isoformat())
+        else:
+            results.append((day, get_daily(day)))
+
+    # Do not report a network failure as "No daily challenge found".
+    for key, days in failed_days.items():
+        print(f"Failed to fetch {', '.join(days)}: {errors[key]}", file=sys.stderr)
+    return results
 
 
 def format_entry(day, challenge, verbose):
@@ -191,21 +223,52 @@ def format_entry(day, challenge, verbose):
     return "\n".join(lines)
 
 
+def shift_years(day, years):
+    """Move a date by whole years; 29 Feb falls back to 28 Feb in non-leap years."""
+    try:
+        return day.replace(year=day.year + years)
+    except ValueError:
+        return day.replace(year=day.year + years, day=28)
+
+
 def build_targets(base_day):
     targets = []
-    for year in range(base_day.year, START_DATE.year - 1, -1):
-        try:
-            day = base_day.replace(year=year)
-        except ValueError:
-            # 29 Feb on a non-leap year falls back to 28 Feb.
-            day = base_day.replace(year=year, day=28)
+    for years_back in range(base_day.year - START_DATE.year + 1):
+        day = shift_years(base_day, -years_back)
         if day >= START_DATE:
             targets.append(day)
     return targets
 
 
+def week_bounds(base_day, week_offset=0):
+    """Return the Monday and Sunday of the week containing base_day, moved by week_offset weeks."""
+    monday = base_day - dt.timedelta(days=base_day.weekday()) + dt.timedelta(weeks=week_offset)
+    return monday, monday + dt.timedelta(days=6)
+
+
+def build_week_targets(monday, sunday):
+    """Return every date from monday to sunday and the same dates in each earlier year.
+
+    Dates before START_DATE are skipped, as are dates whose challenge is not
+    published yet (LeetCode publishes each daily challenge at 00:00 UTC).
+    """
+    latest = dt.datetime.now(dt.timezone.utc).date()
+    targets = []
+    years_back = 0
+    # Shift the whole span rather than each date, so leap years keep 29 Feb
+    # and other years do not get 28 Feb twice.
+    while shift_years(sunday, -years_back) >= START_DATE:
+        day = max(shift_years(monday, -years_back), START_DATE)
+        end = min(shift_years(sunday, -years_back), latest)
+        while day <= end:
+            targets.append(day)
+            day += dt.timedelta(days=1)
+        years_back += 1
+    return targets
+
+
 def sort_challenges(results):
-    difficulty_order = {"Easy": 0, "Medium": 1, "Hard": 2}
+    difficulty_order = {difficulty: index for index, difficulty in enumerate(DIFFICULTIES)}
 
     def sort_key(item):
         day, challenge = item
@@ -225,14 +288,125 @@ def format_link_list_entry(number, challenge):
     )
 
 
+def group_by_difficulty(results):
+    """Split sorted (day, challenge) pairs into difficulty groups and dates without a challenge."""
+    groups = {difficulty: [] for difficulty in DIFFICULTIES}
+    missing = []
+    for day, challenge in results:
+        if challenge is None:
+            missing.append(day)
+        else:
+            difficulty = challenge["question"].get("difficulty") or "Unknown"
+            groups.setdefault(difficulty, []).append((day, challenge))
+    return groups, missing
+
+
+def unique_problems(items):
+    """Return each problem once; LeetCode sometimes reuses a problem on several dates."""
+    seen = set()
+    problems = []
+    for _, challenge in items:
+        slug = challenge["question"]["titleSlug"]
+        if slug not in seen:
+            seen.add(slug)
+            problems.append(challenge)
+    return problems
+
+
+def section_header(title):
+    return f"{title:-^63}"
+
+
+def show_week(parser, args, base_day):
+    try:
+        monday, sunday = week_bounds(base_day, args.week_offset)
+    except OverflowError:
+        parser.error("the selected week is outside the supported date range")
+    if sunday < START_DATE:
+        parser.error(
+            f"the selected week ends before {START_DATE.isoformat()}, "
+            "when LeetCode daily challenges began"
+        )
+
+    results = sort_challenges(fetch_results(build_week_targets(monday, sunday)))
+    groups, missing = group_by_difficulty(results)
+
+    if args.json:
+        payload = {
+            "week_start": monday.isoformat(),
+            "week_end": sunday.isoformat(),
+            "problems": {
+                difficulty: [
+                    {"date": day.isoformat(), "challenge": challenge}
+                    for day, challenge in items
+                ]
+                for difficulty, items in groups.items()
+            },
+            "dates_without_challenge": [day.isoformat() for day in missing],
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(
+        f"LeetCode daily problems for {monday.strftime('%a %Y-%m-%d')} to "
+        f"{sunday.strftime('%a %Y-%m-%d')} and the same dates back to {START_DATE.year}"
+    )
+
+    if args.list_only:
+        for difficulty, items in groups.items():
+            problems = unique_problems(items)
+            print()
+            print(section_header(f"{difficulty} ({len(problems)})"))
+            for number, challenge in enumerate(problems, start=1):
+                print(format_link_list_entry(number, challenge))
+        return 0
+
+    print(f"Grouped by difficulty: {', '.join(DIFFICULTIES)}")
+    print("=" * 60)
+    sections = list(groups.items())
+    if missing:
+        sections.append(("No challenge", [(day, None) for day in missing]))
+    for title, items in sections:
+        print(section_header(f"{title} ({len(items)})"))
+        if not items:
+            print()
+        for day, challenge in items:
+            print(format_entry(day, challenge, args.verbose), end="")
+            print()
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="LeetCode daily challenge for a date and the same date in every year back to 2020."
+        description=(
+            "LeetCode daily challenges for a week (Monday to Sunday), grouped into "
+            "Easy, Medium and Hard, plus the same dates in every year back to 2020."
+        )
     )
     parser.add_argument(
         "-d",
         "--date",
-        help="Base date as YYYY-MM-DD (default: today).",
+        help=(
+            "Any date in the week to show, or the date to show with --day, "
+            "as YYYY-MM-DD (default: today)."
+        ),
+    )
+    period = parser.add_mutually_exclusive_group()
+    period.add_argument(
+        "-w",
+        "--week-offset",
+        type=int,
+        default=0,
+        metavar="N",
+        help=(
+            "Move N weeks from the selected week: -1 is the previous week, "
+            "1 is the next week (default: 0)."
+        ),
+    )
+    period.add_argument(
+        "--day",
+        action="store_true",
+        help="Show a single date and the same date in every year back to 2020 instead of a week.",
     )
     parser.add_argument(
         "-v",
@@ -270,18 +444,13 @@ def main(argv=None):
     else:
         base_day = dt.date.today()
 
+    if not args.day:
+        return show_week(parser, args, base_day)
+
     if base_day < START_DATE:
         parser.error("--date must be on or after 2020-04-01")
 
-    results = []
-    targets = build_targets(base_day)
-    with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(targets))) as pool:
-        for day, challenge, error in pool.map(load_daily, targets):
-            if error is not None:
-                print(f"Failed to fetch {day.isoformat()}: {error}", file=sys.stderr)
-                # Do not report a network failure as "No daily challenge found".
-                continue
-            results.append((day, challenge))
+    results = fetch_results(build_targets(base_day))
     sort_challenges(results)
 
     if args.json:
